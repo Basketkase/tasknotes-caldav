@@ -1,0 +1,40 @@
+name: Dev build
+
+# Every push to a non-main branch publishes a prerelease for BRAT ("latest" channel).
+# BRAT takes the version from the tag, so each build needs a unique one:
+# next patch version + run number, e.g. 0.6.4-dev.17.
+on:
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  dev-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Set dev version in manifest.json (not committed)
+        id: version
+        run: |
+          version=$(node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const [major, minor, patch] = m.version.split("-")[0].split(".").map(Number);
+            m.version = `${major}.${minor}.${patch + 1}-dev.${process.env.GITHUB_RUN_NUMBER}`;
+            fs.writeFileSync("manifest.json", JSON.stringify(m, null, "\t") + "\n");
+            console.log(m.version);
+          ')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Create prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: gh release create "$VERSION" main.js manifest.json styles.css --prerelease --target "$GITHUB_SHA" --title "$VERSION" --notes "Dev build of \`$GITHUB_REF_NAME\` at $GITHUB_SHA"
