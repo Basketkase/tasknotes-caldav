@@ -461,6 +461,8 @@ export class CalDavClient {
 					headers: {
 						Authorization: basicAuthHeader(this.credentials),
 						"User-Agent": "TaskNotes/CalDAV",
+						// Strict servers (Fastmail/Cyrus) answer 415 to an XML body without it.
+						...(params.body ? { "Content-Type": "application/xml; charset=utf-8" } : {}),
 						...params.headers,
 					},
 					body: params.body,

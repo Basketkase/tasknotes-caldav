@@ -112,6 +112,33 @@ describe("authentication header", () => {
 	});
 });
 
+describe("Content-Type header", () => {
+	it("is application/xml on XML requests (Fastmail answers 415 without it)", async () => {
+		const { calls, requestFn } = recorder([() => response(207, MULTISTATUS_ETAGS)]);
+		await makeClient(requestFn).listCollectionEtags("https://cloud.example.com/cal/tasks/");
+
+		expect(calls[0].headers?.["Content-Type"]).toBe("application/xml; charset=utf-8");
+	});
+
+	it("stays text/calendar on PUT", async () => {
+		const { calls, requestFn } = recorder([() => response(204, "", { etag: '"e3"' })]);
+		await makeClient(requestFn).putResource(
+			"https://cloud.example.com/cal/tasks/1.ics",
+			"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+			{ ifMatch: "e2" }
+		);
+
+		expect(calls[0].headers?.["Content-Type"]).toBe("text/calendar; charset=utf-8");
+	});
+
+	it("is absent on bodyless requests", async () => {
+		const { calls, requestFn } = recorder([() => response(200, "BEGIN:VCALENDAR")]);
+		await makeClient(requestFn).getResource("https://cloud.example.com/cal/tasks/1.ics");
+
+		expect(calls[0].headers?.["Content-Type"]).toBeUndefined();
+	});
+});
+
 describe("listCollectionEtags", () => {
 	it("returns resources and excludes the collection itself", async () => {
 		const { requestFn } = recorder([() => response(207, MULTISTATUS_ETAGS)]);
