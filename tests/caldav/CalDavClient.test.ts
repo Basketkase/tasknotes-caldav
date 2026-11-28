@@ -486,6 +486,33 @@ describe("discoverCollections", () => {
 		expect(calls[1].url).toBe("https://cloud.example.com/.well-known/caldav");
 		expect(collections).toHaveLength(1);
 	});
+
+	it("mentions the earlier failure when the final listing fails too", async () => {
+		// Every step rejected the request (415); the last one then 404s on the
+		// fallback URL, which on its own points at the wrong problem.
+		const { requestFn } = recorder([
+			() => response(415),
+			() => response(415),
+			() => response(415),
+			() => response(404),
+		]);
+		await expect(makeClient(requestFn).discoverCollections()).rejects.toMatchObject({
+			kind: "not-found",
+			status: 404,
+			message: expect.stringContaining("earlier with status 415"),
+		});
+	});
+
+	it("keeps the plain error when discovery had no earlier failure", async () => {
+		const { requestFn } = recorder([
+			() => response(207, PRINCIPAL),
+			() => response(207, HOME_SET),
+			() => response(404),
+		]);
+		await expect(makeClient(requestFn).discoverCollections()).rejects.toMatchObject({
+			message: "CalDAV PROPFIND failed with status 404",
+		});
+	});
 });
 
 describe("serverReason", () => {
