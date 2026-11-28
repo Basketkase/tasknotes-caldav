@@ -170,7 +170,17 @@ export class CalDavSettingTab extends PluginSettingTab {
 			"https://cloud.example.com/remote.php/dav",
 			refreshHeader
 		);
-		this.text(body, account, "username", "Username", "The account name on the CalDAV server.");
+		this.text(body, account, "username", "Username", "The account name on the CalDAV server.", "", () => {
+			// The stored copy carries its own username; keep it in step.
+			const stored = this.secretStore.getCredentials(account.id);
+			if (!stored || !account.username) return;
+			try {
+				this.secretStore.setCredentials(account.id, { ...stored, username: account.username });
+			} catch (error) {
+				logger.error("Could not update the stored CalDAV username", { error });
+				new Notice("Could not save the username to secret storage.");
+			}
+		});
 
 		// Write-only: the password lives in Obsidian's SecretStorage and is never
 		// read back into the UI.
@@ -185,6 +195,10 @@ export class CalDavSettingTab extends PluginSettingTab {
 				text.inputEl.type = "password";
 				text.setPlaceholder("Enter a password").onChange((value) => {
 					if (!value) return;
+					if (!account.username) {
+						new Notice("Enter the username first.");
+						return;
+					}
 					try {
 						this.secretStore.setCredentials(account.id, {
 							username: account.username,

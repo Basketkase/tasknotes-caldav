@@ -27,6 +27,7 @@ The plugin is not in the community plugin directory (yet). Two ways to install i
 2. Fill in **Server URL**, **Username** and **Password**. Any address on the server works; the plugin walks up to the account root on its own.
    - Nextcloud: `https://cloud.example.com/remote.php/dav`
    - iCloud: `https://caldav.icloud.com` with an app-specific password
+   - Fastmail: `https://caldav.fastmail.com/dav/` with an app password that has CalDAV access
    - Credentials are only ever sent over `https://` (plain `http://` is allowed for `localhost`).
 3. Under **Task lists**, press **Discover**. Event-only calendars, read-only subscriptions and deleted lists are filtered out.
 4. Route lists: pick a list under **Route another list** and give it tags. Under **Everything else**, choose the list for tasks that match none of them, or *Don't sync*. Under **Project tasks**, choose the list for tasks that belong to a project, or leave them routed by tags. See [Task lists, tags and projects](#task-lists-tags-and-projects).

@@ -129,15 +129,31 @@ export class CalDavClient {
 	 * task list.
 	 */
 	async discoverCollections(): Promise<CalDavCollectionInfo[]> {
-		const principal = await this.findCurrentUserPrincipal();
-		const homeSet = await this.findCalendarHomeSet(principal);
+		const earlierErrors: CalDavError[] = [];
+		const principal = await this.findCurrentUserPrincipal(earlierErrors);
+		const homeSet = await this.findCalendarHomeSet(principal, earlierErrors);
 
-		const response = await this.send({
-			method: "PROPFIND",
-			url: homeSet,
-			headers: { Depth: "1" },
-			body: buildCalendarCollectionsRequest(),
-		});
+		let response: RequestUrlResponse;
+		try {
+			response = await this.send({
+				method: "PROPFIND",
+				url: homeSet,
+				headers: { Depth: "1" },
+				body: buildCalendarCollectionsRequest(),
+			});
+		} catch (error) {
+			// The fallbacks above hide the real cause (e.g. a 415 on every step), so
+			// the unrelated status of this last request would mislead.
+			const first = earlierErrors[0];
+			if (error instanceof CalDavError && first?.status !== undefined) {
+				throw new CalDavError(
+					error.kind,
+					`${error.message} (discovery had already failed earlier with status ${first.status})`,
+					error.status
+				);
+			}
+			throw error;
+		}
 
 		const { responses } = parseMultistatus(response.text);
 		return selectVTodoCollections(responses).map((entry) => ({
@@ -396,7 +412,7 @@ export class CalDavClient {
 		return candidates;
 	}
 
-	private async findCurrentUserPrincipal(): Promise<string> {
+	private async findCurrentUserPrincipal(earlierErrors: CalDavError[]): Promise<string> {
 		for (const candidate of this.principalCandidates()) {
 			try {
 				const response = await this.send({
@@ -413,6 +429,7 @@ export class CalDavClient {
 				// Auth failures are fatal and worth surfacing immediately; anything
 				// else just means this candidate was not the right entry point.
 				if (error instanceof CalDavError && error.kind === "auth") throw error;
+				if (error instanceof CalDavError) earlierErrors.push(error);
 			}
 		}
 
@@ -421,7 +438,10 @@ export class CalDavClient {
 		return this.serverUrl;
 	}
 
-	private async findCalendarHomeSet(principalUrl: string): Promise<string> {
+	private async findCalendarHomeSet(
+		principalUrl: string,
+		earlierErrors: CalDavError[]
+	): Promise<string> {
 		try {
 			const response = await this.send({
 				method: "PROPFIND",
@@ -435,6 +455,7 @@ export class CalDavClient {
 			if (home) return this.resolve(home);
 		} catch (error) {
 			if (error instanceof CalDavError && error.kind === "auth") throw error;
+			if (error instanceof CalDavError) earlierErrors.push(error);
 		}
 		return principalUrl;
 	}
