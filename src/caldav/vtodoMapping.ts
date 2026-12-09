@@ -67,6 +67,8 @@ export interface VTodoTaskPatch {
 	completedDate?: string | null;
 	tags?: string[];
 	recurrence?: string | null;
+	/** Event mode: minutes, from the event's length. */
+	timeEstimate?: number;
 }
 
 export function isVTodoStatus(value: string): value is VTodoStatus {
@@ -553,7 +555,7 @@ export function mergeRemoteTags(
 	return [...remoteTags, ...kept];
 }
 
-function includesTag(tags: readonly string[], tag: string): boolean {
+export function includesTag(tags: readonly string[], tag: string): boolean {
 	const wanted = normalizeTag(tag);
 	return tags.some((candidate) => normalizeTag(candidate) === wanted);
 }

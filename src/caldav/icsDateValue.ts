@@ -211,6 +211,65 @@ export function icsStampToEpochMs(raw: string | undefined): number | null {
 	return Number.isNaN(ms) ? null : ms;
 }
 
+/**
+ * Resolves a wall time in an IANA zone to a UTC instant with Intl, for the
+ * TZID values phones put on events. Null for a zone Intl does not know (a
+ * Windows name, say), which callers read as floating time.
+ */
+export const zoneToUtcViaIntl: ZoneToUtc = (wallTime, tzid) => {
+	const match = TASK_DATE_TIME.exec(wallTime);
+	if (!match) return null;
+	const [, year, month, day, hour, minute, second] = match;
+	const wallMs = Date.UTC(+year, +month - 1, +day, +hour, +minute, second ? +second : 0);
+	try {
+		const parts = new Intl.DateTimeFormat("en-US", {
+			timeZone: tzid,
+			hourCycle: "h23",
+			year: "numeric",
+			month: "numeric",
+			day: "numeric",
+			hour: "numeric",
+			minute: "numeric",
+			second: "numeric",
+		});
+		const offsetAt = (ms: number): number => {
+			const p = Object.fromEntries(parts.formatToParts(new Date(ms)).map((part) => [part.type, +part.value]));
+			return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - ms;
+		};
+		// Offset at the guess, then at the corrected guess, which settles across a DST change.
+		let utcMs = wallMs - offsetAt(wallMs);
+		utcMs = wallMs - offsetAt(utcMs);
+		return new Date(utcMs).toISOString();
+	} catch {
+		return null;
+	}
+};
+
+/** `value` plus whole minutes, in the same form: a date moves by days, a time by minutes. */
+export function addMinutes(value: IcsDateValue, minutes: number): IcsDateValue {
+	const match = TASK_DATE_TIME.exec(value.dateOnly ? `${value.value}T00:00` : value.value);
+	if (!match) return value;
+	const [, year, month, day, hour, minute, second] = match;
+	const ms = Date.UTC(+year, +month - 1, +day, +hour, +minute, second ? +second : 0) + minutes * 60_000;
+	const iso = new Date(ms).toISOString();
+	return { ...value, value: value.dateOnly ? iso.slice(0, 10) : iso.slice(0, 19) };
+}
+
+/** Whole minutes from `start` to `end`, or null when they are not both times of the same form. */
+export function minutesBetween(start: IcsDateValue, end: IcsDateValue): number | null {
+	if (start.dateOnly || end.dateOnly) return null;
+	if (start.utc !== end.utc || start.tzid !== end.tzid) return null;
+	const at = (value: string): number | null => {
+		const match = TASK_DATE_TIME.exec(value);
+		if (!match) return null;
+		const [, year, month, day, hour, minute, second] = match;
+		return Date.UTC(+year, +month - 1, +day, +hour, +minute, second ? +second : 0);
+	};
+	const from = at(start.value);
+	const to = at(end.value);
+	return from === null || to === null ? null : Math.round((to - from) / 60_000);
+}
+
 function utcWallTimeToLocal(utcWallTime: string): string | null {
 	const match = TASK_DATE_TIME.exec(utcWallTime);
 	if (!match) return null;

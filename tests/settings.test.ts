@@ -7,6 +7,11 @@ describe("mergeSettings", () => {
 		expect(settings.accounts).toEqual([]);
 	});
 
+	it("keeps an account saved before event mode a task-list account", () => {
+		const [account] = mergeSettings({ accounts: [{ id: "a", lists: [] } as never] }).accounts;
+		expect(account).toMatchObject({ syncMode: "vtodo", eventPrefix: "Task: ", eventDueBlock: true, eventDefaultMinutes: 15 });
+	});
+
 	it("turns a 0.3.x account without a tag filter into one default list with the account's id", () => {
 		// The id is what notes carry in caldav_account, so it must not change.
 		const [account] = mergeSettings({

@@ -16,7 +16,8 @@ import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsid
 import {
 	buildCalendarCollectionsRequest,
 	buildCalendarHomeSetRequest,
-	buildCalendarQueryVTodoRequest,
+	buildCalendarQueryRequest,
+	type CalendarComponent,
 	buildCollectionTagRequest,
 	buildCurrentUserPrincipalRequest,
 	buildEtagListRequest,
@@ -25,7 +26,7 @@ import {
 	normalizeEtag,
 	parseMultistatus,
 	parseSyncCollection,
-	selectVTodoCollections,
+	selectCollections,
 } from "./caldavXml";
 import { createLogger, type Logger } from "../log";
 
@@ -125,10 +126,10 @@ export class CalDavClient {
 
 	/**
 	 * Walks the RFC 4791 discovery chain and returns only the collections that
-	 * can actually hold VTODOs, so an event-only calendar is never offered as a
-	 * task list.
+	 * can actually hold `component`, so an event-only calendar is never offered
+	 * as a task list (or the reverse).
 	 */
-	async discoverCollections(): Promise<CalDavCollectionInfo[]> {
+	async discoverCollections(component: CalendarComponent = "VTODO"): Promise<CalDavCollectionInfo[]> {
 		const earlierErrors: CalDavError[] = [];
 		const principal = await this.findCurrentUserPrincipal(earlierErrors);
 		const homeSet = await this.findCalendarHomeSet(principal, earlierErrors);
@@ -156,7 +157,7 @@ export class CalDavClient {
 		}
 
 		const { responses } = parseMultistatus(response.text);
-		return selectVTodoCollections(responses).map((entry) => ({
+		return selectCollections(responses, component).map((entry) => ({
 			url: this.resolve(entry.href),
 			displayName: entry.displayName?.trim() || lastPathSegment(entry.href),
 		}));
@@ -185,11 +186,20 @@ export class CalDavClient {
 
 	/** Fetches every VTODO in a collection, bodies included. Used for first sync. */
 	async fetchAllVTodos(collectionUrl: string): Promise<CalDavResource[]> {
+		return this.fetchAll(collectionUrl, "VTODO");
+	}
+
+	/** Every VEVENT in a collection, bodies included. */
+	async fetchAllEvents(collectionUrl: string): Promise<CalDavResource[]> {
+		return this.fetchAll(collectionUrl, "VEVENT");
+	}
+
+	private async fetchAll(collectionUrl: string, component: CalendarComponent): Promise<CalDavResource[]> {
 		const response = await this.send({
 			method: "REPORT",
 			url: collectionUrl,
 			headers: { Depth: "1" },
-			body: buildCalendarQueryVTodoRequest(),
+			body: buildCalendarQueryRequest(component),
 		});
 
 		return parseMultistatus(response.text)

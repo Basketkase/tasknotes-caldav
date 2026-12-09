@@ -1,5 +1,6 @@
 import {
 	buildCalendarCollectionsRequest,
+	buildCalendarQueryRequest,
 	buildCalendarQueryVTodoRequest,
 	buildCurrentUserPrincipalRequest,
 	buildMultigetRequest,
@@ -8,6 +9,7 @@ import {
 	normalizeEtag,
 	parseMultistatus,
 	parseSyncCollection,
+	selectCollections,
 	selectVTodoCollections,
 } from "../../src/caldav/caldavXml";
 
@@ -29,6 +31,10 @@ describe("request bodies", () => {
 		const body = buildCalendarQueryVTodoRequest();
 		expect(body).toContain('<cal:comp-filter name="VCALENDAR">');
 		expect(body).toContain('<cal:comp-filter name="VTODO"/>');
+	});
+
+	it("filters a calendar-query down to VEVENT", () => {
+		expect(buildCalendarQueryRequest("VEVENT")).toContain('<cal:comp-filter name="VEVENT"/>');
 	});
 
 	it("sends an empty sync-token on the first pass", () => {
@@ -221,5 +227,18 @@ describe("parseSyncCollection", () => {
 		expect(result.changed).toEqual([]);
 		expect(result.removed).toEqual([]);
 		expect(result.syncToken).toBeUndefined();
+	});
+});
+
+describe("selectCollections", () => {
+	const base = { href: "/c/", resourceTypes: ["collection", "calendar"], supportedComponents: [] as string[] };
+
+	it("picks calendars that hold the wanted component", () => {
+		const responses = [
+			{ ...base, supportedComponents: ["VEVENT"] },
+			{ ...base, supportedComponents: ["VTODO"] },
+		];
+		expect(selectCollections(responses, "VEVENT")).toEqual([responses[0]]);
+		expect(selectCollections(responses, "VTODO")).toEqual([responses[1]]);
 	});
 });

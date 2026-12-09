@@ -1,6 +1,6 @@
 # TaskNotes CalDAV
 
-Keep your [TaskNotes](https://github.com/callumalpass/tasknotes) tasks in sync with CalDAV task lists — Nextcloud Tasks, Apple Reminders, Radicale, Baikal, anything that stores VTODOs. Create a task in Obsidian and it shows up on your phone a couple of seconds later. Tick it off on the phone and the note updates on the next sync. Tags and projects decide which list a task lands in: `#work` to your Work list, everything that belongs to a project to a project list, everything else to a default list.
+Keep your [TaskNotes](https://github.com/callumalpass/tasknotes) tasks in sync with CalDAV task lists — Nextcloud Tasks, Apple Reminders, Radicale, Baikal, anything that stores VTODOs — or, per account, with calendar events (see [Calendar events mode](#calendar-events-mode)). Create a task in Obsidian and it shows up on your phone a couple of seconds later. Tick it off on the phone and the note updates on the next sync. Tags and projects decide which list a task lands in: `#work` to your Work list, everything that belongs to a project to a project list, everything else to a default list.
 
 This is a companion plugin: it does nothing on its own and needs TaskNotes installed and enabled. Your tasks stay ordinary Markdown notes; the plugin only adds a few `caldav_*` keys to their frontmatter.
 
@@ -64,6 +64,31 @@ The note body is **not** synced. Anything the plugin doesn't model — a descrip
 
 **Projects.** A task whose *Projects* field links a plain note (an existing note that isn't a task or a daily note) carries those notes' names in `X-TASKNOTES-PROJECTS`. Task apps don't show that, so the title on the server also starts with the first project: `House | Fix the roof`. The prefix only exists on the server; your note's title stays `Fix the roof`. Edit the prefix on the phone and it's put back on the next sync. A task that belongs to a project only through its parent task gets no prefix, since it sits under that parent anyway.
 
+## Calendar events mode
+
+Some servers have no task lists at all (Fastmail, for one), and some people would rather see tasks on their calendar. Set an account's **Sync tasks as** to *Calendar events (VEVENT)* and its lists become calendars. The choice can only be made while the account has no lists, since task lists and calendars are different collections.
+
+| TaskNotes | Calendar event |
+|---|---|
+| Scheduled date and time | An event starting then |
+| Time estimate | The event's length (the *Default event length*, 15 minutes, when there is none) |
+| Scheduled date without a time | An all-day event |
+| Due date and time | A second, 15-minute event, `Task Due: …` (all-day when there is no time). Turn off with *Due date events*. |
+| Title | `Task: ` plus the title, `Task: ✓ ` once it is done (`Task Due: ` on the due event) |
+| Tags | Categories |
+| Reminders | Alarms: those anchored to the scheduled time on the scheduled event, those anchored to the due date on the due event |
+| Status, priority, projects, estimate | Text in the event's description, for reading |
+
+A task with neither a scheduled nor a due date has no events. Give it a date and its events appear; take the dates away and they are removed, while the note stays linked.
+
+**Coming back.** Moving or resizing an event changes the task's scheduled date and time estimate, moving the due event changes the due date, and renaming an event renames the task. An alarm added on a phone is left alone. Deleting an event removes that date from the task and keeps the note, so nothing is archived or deleted by a calendar edit. Text you type in an event's description below the block the plugin writes is kept.
+
+**Creating tasks from the calendar.** An event whose title starts with the *Event title prefix* (`Task: ` by default, any case) becomes a task, in the calendar's list with its tags. Events without the prefix are ignored, so a shared calendar is safe. Linked events are matched by hidden properties, not by title, so a phone app that removes the prefix doesn't unlink anything: the prefix is put back on the next sync. Changing the prefix in the settings rewrites every title already on the server. A recurring event is not imported.
+
+**Lists** work as they do for task lists: tags route a task to a calendar, and moving an event to another calendar on a phone swaps the task's routing tags.
+
+Not in events mode: recurring tasks (they get no events, and recurring events are not imported), status, priority, and the note body. Every event body is fetched whenever the calendar changes, which is fine for a calendar of your own and slow for a very large shared one. A task can't move between an events account and a task-list account by changing its tags.
+
 ## Task lists, tags and projects
 
 An account is one server login; it can sync any number of its lists. Each list gets tags, and the rows are tried top to bottom:
@@ -126,7 +151,7 @@ src/tasknotes.ts          the slice of the TaskNotes runtime API used, plus the 
 src/CalDavSyncService.ts  push, pull, conflicts, relations, retry queue
 src/SettingsTab.ts        account settings UI
 src/settings.ts           settings types and defaults
-src/caldav/               pure modules: CalDAV client, XML, ICS dates, VTODO mapping, routing, reconciliation
+src/caldav/               pure modules: CalDAV client, XML, ICS dates, VTODO and VEVENT mapping, routing, reconciliation
 tests/caldav/             unit tests for src/caldav/
 ```
 

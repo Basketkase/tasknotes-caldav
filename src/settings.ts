@@ -9,6 +9,9 @@ export type CalDavRemoteDeletionPolicy = "archive" | "delete" | "unlink";
 /** VTODO STATUS values, for the per-status override table. */
 export type CalDavVTodoStatus = "NEEDS-ACTION" | "IN-PROCESS" | "COMPLETED" | "CANCELLED";
 
+/** What a task becomes on the server: a VTODO in a task list, or VEVENTs in a calendar. */
+export type CalDavSyncMode = "vtodo" | "vevent";
+
 /**
  * One CalDAV collection synced as a task list, and the tags routed to it.
  *
@@ -35,6 +38,14 @@ export interface CalDavAccountSettings {
 	id: string; // Stable id, also namespaces the stored secret
 	name: string;
 	enabled: boolean;
+	/** Fixed while the account has lists: task lists and calendars are different collections. */
+	syncMode: CalDavSyncMode;
+	/** Event mode: title prefix of every event written, and the only marker that imports a foreign event as a task. */
+	eventPrefix: string;
+	/** Event mode: also write a short event for the due date. */
+	eventDueBlock: boolean;
+	/** Event mode: length in minutes of a timed event whose task has no time estimate. */
+	eventDefaultMinutes: number;
 	serverUrl: string; // Base URL used for discovery
 	username: string; // Non-secret half of the credentials
 	syncIntervalMinutes: number;
@@ -82,6 +93,10 @@ export const DEFAULT_SETTINGS: CalDavSettings = {
 export const DEFAULT_ACCOUNT: Omit<CalDavAccountSettings, "id"> = {
 	name: "",
 	enabled: false, // Stays off until credentials and a list are chosen
+	syncMode: "vtodo",
+	eventPrefix: "Task: ",
+	eventDueBlock: true,
+	eventDefaultMinutes: 15,
 	serverUrl: "",
 	username: "",
 	syncIntervalMinutes: 15,

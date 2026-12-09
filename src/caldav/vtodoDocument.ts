@@ -34,24 +34,26 @@ interface PropertyEntry {
 type VTodoEntry = PropertyEntry | NestedComponent;
 
 export interface VTodoDocument {
-	/** Everything before `BEGIN:VTODO`, verbatim. */
+	/** The component this document isolates: VTODO, or VEVENT for calendar events. */
+	component: string;
+	/** Everything before `BEGIN:<component>`, verbatim. */
 	prologue: string[];
 	entries: VTodoEntry[];
-	/** Everything after `END:VTODO`, verbatim. */
+	/** Everything after `END:<component>`, verbatim. */
 	epilogue: string[];
 }
 
 const MAX_LINE_OCTETS = 75;
 
 /**
- * Parses an iCalendar object and isolates its first VTODO.
- * Returns null when the payload contains no VTODO (e.g. the server handed back
- * a VEVENT, or an error page).
+ * Parses an iCalendar object and isolates its first VTODO (or `component`).
+ * Returns null when the payload contains no such component (e.g. the server
+ * handed back a VEVENT, or an error page).
  */
-export function parseVTodoDocument(icsText: string): VTodoDocument | null {
+export function parseVTodoDocument(icsText: string, component = "VTODO"): VTodoDocument | null {
 	const lines = unfoldLines(icsText);
 
-	const start = lines.findIndex((line) => line.trim().toUpperCase() === "BEGIN:VTODO");
+	const start = lines.findIndex((line) => line.trim().toUpperCase() === `BEGIN:${component}`);
 	if (start === -1) return null;
 
 	const entries: VTodoEntry[] = [];
@@ -63,7 +65,7 @@ export function parseVTodoDocument(icsText: string): VTodoDocument | null {
 		const line = lines[index];
 		const upper = line.trim().toUpperCase();
 
-		if (upper === "END:VTODO" && depth === 0) break;
+		if (upper === `END:${component}` && depth === 0) break;
 
 		if (upper.startsWith("BEGIN:")) {
 			depth++;
@@ -91,15 +93,17 @@ export function parseVTodoDocument(icsText: string): VTodoDocument | null {
 	if (index >= lines.length) return null;
 
 	return {
+		component,
 		prologue: lines.slice(0, start),
 		entries,
 		epilogue: lines.slice(index + 1),
 	};
 }
 
-/** Builds a minimal VCALENDAR wrapper around a brand-new VTODO. */
-export function createVTodoDocument(): VTodoDocument {
+/** Builds a minimal VCALENDAR wrapper around a brand-new VTODO (or `component`). */
+export function createVTodoDocument(component = "VTODO"): VTodoDocument {
 	return {
+		component,
 		prologue: [
 			"BEGIN:VCALENDAR",
 			"VERSION:2.0",
@@ -114,13 +118,13 @@ export function createVTodoDocument(): VTodoDocument {
 export function serializeVTodoDocument(doc: VTodoDocument): string {
 	const lines: string[] = [
 		...doc.prologue,
-		"BEGIN:VTODO",
+		`BEGIN:${doc.component}`,
 		...doc.entries.flatMap((entry) =>
 			entry.kind === "component"
 				? entry.lines
 				: [serializeContentLine(entry.property)]
 		),
-		"END:VTODO",
+		`END:${doc.component}`,
 		...doc.epilogue,
 	];
 

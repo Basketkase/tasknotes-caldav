@@ -20,6 +20,9 @@ export interface LocalTaskSnapshot {
 	uid?: string;
 	href?: string;
 	etag?: string;
+	/** Event mode: the due-date event. */
+	dueHref?: string;
+	dueEtag?: string;
 	/** Epoch ms of the last local edit (`dateModified`, or file mtime). */
 	changedAtMs: number | null;
 	/** Fingerprint recorded at the last successful sync. */

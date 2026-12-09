@@ -60,9 +60,16 @@ describe("getCalDavRelevantFingerprint", () => {
 		);
 	});
 
+	it("counts the time estimate only in event mode", () => {
+		expect(getCalDavRelevantFingerprint(makeTask({ timeEstimate: 30 }))).toBe(getCalDavRelevantFingerprint(makeTask()));
+		expect(getCalDavRelevantFingerprint(makeTask({ timeEstimate: 30 }), { events: true })).not.toBe(
+			getCalDavRelevantFingerprint(makeTask(), { events: true })
+		);
+	});
+
 	it("exposes the frontmatter keys the integration owns", () => {
 		expect(CALDAV_FRONTMATTER_KEYS.uid).toBe("caldav_uid");
-		expect(CALDAV_FRONTMATTER_KEY_LIST).toHaveLength(5);
+		expect(CALDAV_FRONTMATTER_KEY_LIST).toHaveLength(7);
 		expect(CALDAV_FRONTMATTER_KEY_LIST.every((key) => key.startsWith("caldav_"))).toBe(true);
 	});
 });

@@ -18,6 +18,7 @@ import type { CalDavAccountSettings, CalDavTaskList } from "./settings";
 import {
 	MUTATION_SOURCE,
 	type PriorityConfig,
+	type Reminder,
 	type TaskDependency,
 	type TaskInfo,
 	type TaskNotesApi,
@@ -66,6 +67,21 @@ import {
 	type VTodoDocument,
 } from "./caldav/vtodoDocument";
 import { applyReminders, readReminders } from "./caldav/vtodoAlarms";
+import { planEventSlot } from "./caldav/eventReconciliation";
+import { zoneToUtcViaIntl } from "./caldav/icsDateValue";
+import {
+	applyTaskToEvent,
+	eventKind,
+	eventOwnerUid,
+	eventUid,
+	eventView,
+	importableEvent,
+	readEventIntoTaskPatch,
+	readEventReminders,
+	wantedEvents,
+	type EventKind,
+	type EventMappingContext,
+} from "./caldav/veventMapping";
 import { applyRelations, hasStaleRelations, readRelations, type VTodoRelations } from "./caldav/vtodoRelations";
 
 /** How often the retry queue is drained. */
@@ -273,7 +289,7 @@ export class CalDavSyncService {
 		const task = updatedTask ?? (await this.api.tasks.get(path));
 		if (!task) return;
 
-		const fingerprint = getCalDavRelevantFingerprint(task);
+		const fingerprint = this.fingerprint(task);
 		if (this.state.fingerprints[path] === fingerprint) return; // nothing sync-relevant changed
 
 		// The fingerprint is only recorded once the edit reached the server. An
@@ -294,11 +310,14 @@ export class CalDavSyncService {
 		const target = this.findTarget(asString(previousFrontmatter?.[CALDAV_FRONTMATTER_KEYS.account]));
 		const href = asString(previousFrontmatter?.[CALDAV_FRONTMATTER_KEYS.href]);
 		const etag = asString(previousFrontmatter?.[CALDAV_FRONTMATTER_KEYS.etag]);
-		if (!target?.account.enabled || !href) return;
+		const dueHref = asString(previousFrontmatter?.[CALDAV_FRONTMATTER_KEYS.dueHref]);
+		const dueEtag = asString(previousFrontmatter?.[CALDAV_FRONTMATTER_KEYS.dueEtag]);
+		if (!target?.account.enabled || (!href && !dueHref)) return;
 
 		try {
 			const client = this.createClient(target.account);
-			await client.deleteResource(href, etag ? { ifMatch: etag } : {});
+			if (href) await client.deleteResource(href, etag ? { ifMatch: etag } : {});
+			if (dueHref) await client.deleteResource(dueHref, dueEtag ? { ifMatch: dueEtag } : {});
 			await this.forgetTask(path);
 		} catch (error) {
 			this.logError("Failed to delete remote task", error, { operation: "delete-remote" });
@@ -333,7 +352,7 @@ export class CalDavSyncService {
 	 */
 	private async pushIfStillChanged(path: string): Promise<void> {
 		const task = await this.api.tasks.get(path);
-		if (task && this.state.fingerprints[path] === getCalDavRelevantFingerprint(task)) return;
+		if (task && this.state.fingerprints[path] === this.fingerprint(task)) return;
 		await this.pushTask(path);
 	}
 
@@ -346,7 +365,16 @@ export class CalDavSyncService {
 		const target = task ? await this.routeTarget(task) : undefined;
 		// A list waiting for its first sync uploads its tasks during that sync.
 		if (!task || !target?.list.initialSyncCompleted) return;
-		await this.putTask(target, task);
+		const linked = this.findTarget(this.listIdAt(path));
+		// A task cannot follow its tags to another account in event mode, nor between events and VTODOs:
+		// those are different collections, and its stored links point into the old one.
+		const eventMode = linked?.account.syncMode === "vevent" || target.account.syncMode === "vevent";
+		if (linked && linked.account !== target.account && eventMode) return;
+		await this.putTaskTo(target, task);
+	}
+
+	private putTaskTo(target: SyncTarget, task: TaskInfo): Promise<void> {
+		return target.account.syncMode === "vevent" ? this.syncEventTask(target, task) : this.putTask(target, task);
 	}
 
 	private async putTask(target: SyncTarget, task: TaskInfo): Promise<void> {
@@ -549,7 +577,8 @@ export class CalDavSyncService {
 			// just to discover none of them are tasks.
 			const tags = new Map<string, { ctag?: string; syncToken?: string }>();
 			for (const list of active) tags.set(list.id, await client.getCollectionTag(list.url));
-			const scale = this.priorityScaleKey();
+			// What the server copies were last written with; a change rewrites them all.
+			const scale = account.syncMode === "vevent" ? eventFormatKey(account) : this.priorityScaleKey();
 			const unchanged = active.every((list) => {
 				const tag = tags.get(list.id);
 				const currentTag = tag?.ctag ?? tag?.syncToken;
@@ -557,6 +586,15 @@ export class CalDavSyncService {
 				return currentTag !== undefined && state?.ctag === currentTag && state.priorityScale === scale;
 			});
 			if (unchanged && !force) return [];
+
+			if (account.syncMode === "vevent") {
+				failures.push(...(await this.syncEventAccount(account, client)));
+				if (failures.length === 0) {
+					for (const list of active) this.recordCollectionState(list, tags.get(list.id), scale);
+				}
+				await this.plugin.saveState();
+				return failures;
+			}
 
 			// A VTODO-filtered calendar-query returns only tasks, and returns all
 			// of them — completeness is what makes deletion detection safe.
@@ -576,15 +614,7 @@ export class CalDavSyncService {
 
 				// Only a clean run moves the bookmark; otherwise the next poll would
 				// see an unchanged list and never retry what failed.
-				if (listFailures.length === 0) {
-					const tag = tags.get(list.id);
-					this.state.collectionState[list.id] = {
-						syncToken: tag?.syncToken ?? this.state.collectionState[list.id]?.syncToken,
-						ctag: tag?.ctag ?? tag?.syncToken,
-						lastSyncedAt: new Date().toISOString(),
-						priorityScale: scale,
-					};
-				}
+				if (listFailures.length === 0) this.recordCollectionState(list, tags.get(list.id), scale);
 			}
 			await this.plugin.saveState();
 			return failures;
@@ -594,6 +624,19 @@ export class CalDavSyncService {
 		} finally {
 			this.inFlightAccounts.delete(accountId);
 		}
+	}
+
+	private recordCollectionState(
+		list: CalDavTaskList,
+		tag: { ctag?: string; syncToken?: string } | undefined,
+		scale: string
+	): void {
+		this.state.collectionState[list.id] = {
+			syncToken: tag?.syncToken ?? this.state.collectionState[list.id]?.syncToken,
+			ctag: tag?.ctag ?? tag?.syncToken,
+			lastSyncedAt: new Date().toISOString(),
+			priorityScale: scale,
+		};
 	}
 
 	/**
@@ -949,8 +992,12 @@ export class CalDavSyncService {
 	 * server, so once that is lifted the task uploads again.
 	 */
 	private async releaseTask(target: SyncTarget, path: string): Promise<void> {
-		const href = asString(this.readFrontmatterAt(path)?.[CALDAV_FRONTMATTER_KEYS.href]);
-		if (href) await this.createClient(target.account).deleteResource(href);
+		const frontmatter = this.readFrontmatterAt(path);
+		const client = this.createClient(target.account);
+		for (const key of [CALDAV_FRONTMATTER_KEYS.href, CALDAV_FRONTMATTER_KEYS.dueHref]) {
+			const href = asString(frontmatter?.[key]);
+			if (href) await client.deleteResource(href);
+		}
 		await this.clearSyncMetadata(path);
 		await this.forgetTask(path);
 		this.logger.info("Stopped syncing a task that is excluded now", { details: { path } });
@@ -992,7 +1039,7 @@ export class CalDavSyncService {
 			const routed = routeTask(task, routing, listId, await this.projectAncestry(task));
 			const destination = remaining.find((candidate) => candidate.id === routed);
 			await this.isolate(failures, task.path, () =>
-				destination ? this.putTask({ account, list: destination }, task) : this.unlinkTask(task.path)
+				destination ? this.putTaskTo({ account, list: destination }, task) : this.unlinkTask(task.path)
 			);
 		}
 
@@ -1420,8 +1467,13 @@ export class CalDavSyncService {
 		const previews: ListFirstSyncPreview[] = [];
 		for (const list of pending) {
 			const target = { account, list };
-			const remotes = await this.fetchRemoteSnapshots(client, list);
-			const locals = await this.snapshotListTasks(target, list.id);
+			const { remotes, locals } =
+				account.syncMode === "vevent"
+					? await this.eventFirstSyncSnapshots(client, target)
+					: {
+							remotes: await this.fetchRemoteSnapshots(client, list),
+							locals: await this.snapshotListTasks(target, list.id),
+						};
 			const moveIn: string[] = [];
 			for (const task of tasks) {
 				const linked = this.listIdAt(task.path);
@@ -1441,6 +1493,13 @@ export class CalDavSyncService {
 		const account = this.getAccount(accountId);
 		if (!account) return [];
 		const failures: SyncFailure[] = [];
+
+		if (account.syncMode === "vevent") {
+			// The event pass uploads, imports and links in one go, from the same plan it uses on every poll.
+			for (const { list } of previews) list.initialSyncCompleted = true;
+			await this.plugin.saveSettings();
+			return this.syncEventAccount(account, this.createClient(account));
+		}
 
 		for (const { list, plan, moveIn } of previews) {
 			const target = { account, list };
@@ -1500,6 +1559,378 @@ export class CalDavSyncService {
 	}
 
 	// -----------------------------------------------------------------------
+	// Event mode: tasks as calendar events
+	// -----------------------------------------------------------------------
+
+	private eventContext(target: SyncTarget): EventMappingContext {
+		const { account } = target;
+		return {
+			...this.mappingContext(target),
+			zoneToUtc: zoneToUtcViaIntl,
+			prefix: account.eventPrefix,
+			dueBlock: account.eventDueBlock,
+			defaultMinutes: account.eventDefaultMinutes,
+		};
+	}
+
+	private async fetchRemoteEvents(client: CalDavClient, list: CalDavTaskList): Promise<RemoteEvent[]> {
+		// shortcut: every event body is fetched each time the calendar changes; a big shared
+		// calendar wants a time-range or sync-collection query instead.
+		return (await client.fetchAllEvents(list.url)).map((resource) =>
+			toRemoteEvent(resource.url, resource.etag, resource.data)
+		);
+	}
+
+	/** Local tasks that would have events or already do, and the events that could match them or import. */
+	private async eventFirstSyncSnapshots(
+		client: CalDavClient,
+		target: SyncTarget
+	): Promise<{ remotes: RemoteTodoSnapshot[]; locals: LocalTaskSnapshot[] }> {
+		const context = this.eventContext(target);
+		const locals: LocalTaskSnapshot[] = [];
+		for (const local of await this.snapshotListTasks(target, target.list.id)) {
+			const task = await this.api.tasks.get(local.path);
+			const wanted = task && wantedEvents(task, context);
+			if (local.uid || wanted?.scheduled || wanted?.due) locals.push(local);
+		}
+		const remotes = (await this.fetchRemoteEvents(client, target.list))
+			.filter(
+				(event) =>
+					event.doc &&
+					event.ownerUid &&
+					event.kind === "scheduled" &&
+					(importableEvent(event.doc, target.account.eventPrefix) || locals.some((local) => local.uid === event.ownerUid))
+			)
+			.map((event) => ({ uid: event.ownerUid ?? "", url: event.url, etag: event.etag, revisionMs: event.revisionMs }));
+		return { remotes, locals };
+	}
+
+	/**
+	 * One polling pass over an account's calendars: every task is reconciled
+	 * with its events, and prefixed events nobody linked yet become tasks.
+	 *
+	 * Events are looked up across all the calendars of the account, so one
+	 * moved to another calendar on a phone is followed (swapping the routing
+	 * tags) instead of being read as a deleted date.
+	 */
+	private async syncEventAccount(account: CalDavAccountSettings, client: CalDavClient): Promise<SyncFailure[]> {
+		const failures: SyncFailure[] = [];
+		const remotes: { list: CalDavTaskList; event: RemoteEvent }[] = [];
+		for (const list of account.lists) {
+			for (const event of await this.fetchRemoteEvents(client, list)) remotes.push({ list, event });
+		}
+
+		const tasks = await this.api.tasks.list();
+		const linkedUrls = new Set<string>();
+		const knownUids = new Set<string>();
+		for (const task of tasks) {
+			const frontmatter = this.readFrontmatterAt(task.path);
+			for (const key of [CALDAV_FRONTMATTER_KEYS.href, CALDAV_FRONTMATTER_KEYS.dueHref]) {
+				const href = asString(frontmatter?.[key]);
+				if (href) linkedUrls.add(href);
+			}
+			const uid = asString(frontmatter?.[CALDAV_FRONTMATTER_KEYS.uid]);
+			if (uid) knownUids.add(uid);
+		}
+
+		const byOwner = new Map<string, Partial<Record<EventKind, RemoteEvent>>>();
+		const byUrl = new Map<string, RemoteEvent>();
+		for (const { event } of remotes) {
+			byUrl.set(event.url, event);
+			if (!event.doc || !event.ownerUid) continue;
+			const owned = byOwner.get(event.ownerUid) ?? {};
+			const current = owned[event.kind];
+			// A copy left behind by a failed move must not shadow the linked one.
+			if (!current || (!linkedUrls.has(current.url) && linkedUrls.has(event.url))) owned[event.kind] = event;
+			byOwner.set(event.ownerUid, owned);
+		}
+		const find = (uid: string | undefined, kind: EventKind, href: string | undefined) =>
+			(uid ? byOwner.get(uid)?.[kind] : undefined) ?? (href ? byUrl.get(href) : undefined);
+
+		const handled = new Set<string>();
+		for (const list of account.lists.filter((candidate) => candidate.initialSyncCompleted)) {
+			const listTarget = { account, list };
+			for (const local of await this.snapshotListTasks(listTarget)) {
+				if (handled.has(local.path)) continue;
+				handled.add(local.path);
+				await this.isolate(failures, local.path, async () => {
+					if (local.uid && (await this.releasedLink(local.path))) return this.releaseTask(listTarget, local.path);
+					let task = await this.api.tasks.get(local.path);
+					if (!task) return;
+
+					const routed = await this.routeTarget(task);
+					let target = routed && routed.account === account && routed.list.initialSyncCompleted ? routed : listTarget;
+					const lookup = (kind: EventKind) => find(local.uid, kind, kind === "due" ? local.dueHref : local.href);
+					const primary = lookup("scheduled") ?? lookup("due");
+					const moved = primary && account.lists.find((candidate) => inCollection(primary.url, candidate.url));
+					if (moved && moved !== list && moved.initialSyncCompleted) {
+						const { tags } = rehomeForList(
+							{ tags: task.tags ?? [], projectTask: false },
+							routeOf(list),
+							routeOf(moved),
+							projectListId(routingFor(account))
+						);
+						this.handlingPaths.add(local.path);
+						try {
+							task = await this.api.tasks.update(local.path, { tags }, CONTEXT);
+						} finally {
+							this.handlingPaths.delete(local.path);
+						}
+						target = { account, list: moved };
+					}
+					await this.syncEventTask(target, task, find);
+				});
+			}
+		}
+
+		for (const { list, event } of remotes) {
+			if (!list.initialSyncCompleted || !event.doc || !event.ownerUid || knownUids.has(event.ownerUid)) continue;
+			if (!importableEvent(event.doc, account.eventPrefix)) continue;
+			knownUids.add(event.ownerUid);
+			await this.isolate(failures, `server event ${event.ownerUid}`, () => this.importEvent({ account, list }, event));
+		}
+		return failures;
+	}
+
+	/**
+	 * Brings one task and its events (scheduled, due) in line, in whichever
+	 * direction each needs. `find` supplies events already fetched by a poll;
+	 * without it the events are read from the hrefs the note holds.
+	 */
+	private async syncEventTask(
+		target: SyncTarget,
+		task: TaskInfo,
+		find?: (uid: string | undefined, kind: EventKind, href: string | undefined) => RemoteEvent | undefined
+	): Promise<void> {
+		const { path } = task;
+		const file = this.getFile(path);
+		if (!file) return;
+		const context = this.eventContext(target);
+		const wanted = wantedEvents(task, context);
+		const snapshot = this.snapshotTask(task, file, true);
+		// Nothing to write and nothing linked: a task without dates stays out of the calendar.
+		if (!snapshot.uid && !wanted.scheduled && !wanted.due) return;
+
+		const uid = snapshot.uid ?? generateUid();
+		const client = this.createClient(target.account);
+		const stored: Record<EventKind, { href?: string; etag?: string }> = {
+			scheduled: { href: snapshot.href, etag: snapshot.etag },
+			due: { href: snapshot.dueHref, etag: snapshot.dueEtag },
+		};
+		const links = { scheduled: { ...stored.scheduled }, due: { ...stored.due } };
+		const localChanged = snapshot.syncedFingerprint !== snapshot.fingerprint;
+		const primaryKind: EventKind = wanted.scheduled ? "scheduled" : "due";
+		const updates: Record<string, unknown> = {};
+		const pulledReminders: Reminder[] = [];
+		// A refused write is settled by the next poll; recording the task as synced would hide it.
+		let incomplete = false;
+		// Pulled events that still differ from what the task writes, e.g. a prefix a phone removed.
+		const rewrite: { kind: EventKind; remote: RemoteEvent }[] = [];
+
+		const write = async (kind: EventKind, remote: RemoteEvent | undefined, probe: VTodoDocument): Promise<void> => {
+			// A calendar other than the target's: write there first, then drop the old copy.
+			const moving = remote && !inCollection(remote.url, target.list.url);
+			const reuse = remote && !moving ? remote : undefined;
+			if (reuse?.doc && eventView(reuse.doc, context) === eventView(probe, context)) {
+				links[kind] = { href: reuse.url, etag: reuse.etag };
+				return;
+			}
+			const href = reuse?.url ?? joinUrl(target.list.url, `${eventUid(uid, kind)}.ics`);
+			const result = await client.putResource(
+				href,
+				serializeVTodoDocument(probe),
+				!reuse ? { ifNoneMatch: "*" } : reuse.etag ? { ifMatch: reuse.etag } : {}
+			);
+			if (result.conflict) {
+				incomplete = true;
+				return;
+			}
+			links[kind] = { href, etag: result.etag };
+			if (moving) await client.deleteResource(remote.url, remote.etag ? { ifMatch: remote.etag } : {});
+		};
+
+		for (const kind of EVENT_KINDS) {
+			const { href, etag } = stored[kind];
+			const remote = find
+				? find(snapshot.uid, kind, href)
+				: href
+					? toRemoteEventOrUndefined(await client.getResource(href), etag)
+					: undefined;
+			if (remote && !remote.doc) continue; // unreadable: neither deleted nor overwritten
+
+			let probe: VTodoDocument | undefined;
+			if (wanted[kind]) {
+				probe = (remote ? parseVTodoDocument(remote.data, "VEVENT") : null) ?? createVTodoDocument("VEVENT");
+				applyTaskToEvent(probe, task, kind, context, { uid });
+			}
+			const stale = Boolean(remote?.doc && probe && eventView(remote.doc, context) !== eventView(probe, context));
+			const action = planEventSlot({
+				wanted: wanted[kind],
+				href,
+				etag,
+				localChanged,
+				changedAtMs: snapshot.changedAtMs,
+				remote: remote && { etag: remote.etag, revisionMs: remote.revisionMs },
+				stale,
+			});
+
+			switch (action) {
+				case "write":
+					await write(kind, remote, probe as VTodoDocument);
+					break;
+				case "pull": {
+					if (!remote?.doc || !probe) break;
+					const primary = kind === primaryKind;
+					const changed = changedFields(
+						readEventIntoTaskPatch(remote.doc, kind, context, primary),
+						readEventIntoTaskPatch(probe, kind, context, primary)
+					);
+					Object.assign(updates, toTaskUpdate(changed, task, this.protectedTags(target.list)));
+					pulledReminders.push(...readEventReminders(remote.doc, kind));
+					links[kind] = { href: remote.url, etag: remote.etag };
+					if (stale) rewrite.push({ kind, remote });
+					break;
+				}
+				case "clear":
+					updates[kind === "due" ? "due" : "scheduled"] = undefined;
+					links[kind] = {};
+					break;
+				case "delete": {
+					const removed = await client.deleteResource(
+						remote?.url ?? "",
+						remote?.etag ? { ifMatch: remote.etag } : {}
+					);
+					if (removed.conflict) incomplete = true;
+					else links[kind] = {};
+					break;
+				}
+				case "forget":
+					links[kind] = {};
+					break;
+				case "none":
+					// Follows an event that sits at another URL now, e.g. after a move on a phone.
+					if (remote) links[kind] = { href: remote.url, etag: remote.etag };
+					break;
+			}
+		}
+
+		if (pulledReminders.length > 0) {
+			const byId = new Map((task.reminders ?? []).map((reminder) => [reminder.id, reminder]));
+			for (const reminder of pulledReminders) byId.set(reminder.id, reminder);
+			const merged = [...byId.values()];
+			if (JSON.stringify(merged) !== JSON.stringify(task.reminders ?? [])) updates.reminders = merged;
+		}
+
+		let currentPath = path;
+		this.handlingPaths.add(path);
+		try {
+			let after = task;
+			if (Object.keys(updates).length > 0) {
+				after = await this.api.tasks.update(path, updates as Partial<TaskInfo>, CONTEXT);
+				currentPath = after.path;
+			}
+			this.handlingPaths.add(currentPath);
+			for (const { kind, remote } of rewrite) {
+				const probe = parseVTodoDocument(remote.data, "VEVENT") as VTodoDocument;
+				applyTaskToEvent(probe, after, kind, context, { uid });
+				await write(kind, remote, probe);
+			}
+			const changed = await this.stampEventMetadata(currentPath, { uid, listId: target.list.id, links }, !incomplete);
+			if (currentPath !== path) await this.forgetTask(path);
+			const href = links.scheduled.href ?? links.due.href;
+			if (changed && href) await this.indexResource({ uid, path: currentPath, href });
+		} finally {
+			this.handlingPaths.delete(path);
+			this.handlingPaths.delete(currentPath);
+		}
+	}
+
+	/**
+	 * Writes the note's link to its events. Skipped when it already says the
+	 * same, so a poll that finds nothing to do does not touch the note.
+	 * Resolves with whether anything was written.
+	 */
+	private async stampEventMetadata(
+		path: string,
+		meta: {
+			uid: string;
+			listId: string;
+			links: Record<EventKind, { href?: string; etag?: string }>;
+		},
+		recordFingerprint: boolean
+	): Promise<boolean> {
+		const keys = CALDAV_FRONTMATTER_KEYS;
+		const wanted = {
+			[keys.uid]: meta.uid,
+			[keys.account]: meta.listId,
+			[keys.href]: meta.links.scheduled.href,
+			[keys.etag]: meta.links.scheduled.etag,
+			[keys.dueHref]: meta.links.due.href,
+			[keys.dueEtag]: meta.links.due.etag,
+		};
+		const current = this.readFrontmatterAt(path);
+		const changed = Object.entries(wanted).some(([key, value]) => asString(current?.[key]) !== value);
+		if (changed) {
+			await this.plugin.app.fileManager.processFrontMatter(this.requireFile(path), (frontmatter) => {
+				for (const [key, value] of Object.entries(wanted)) {
+					if (value) frontmatter[key] = value;
+					else delete frontmatter[key];
+				}
+				frontmatter[keys.syncedAt] = new Date().toISOString();
+			});
+		}
+		if (recordFingerprint) {
+			const task = await this.api.tasks.get(path);
+			if (task) await this.recordFingerprint(path, getCalDavRelevantFingerprint(task, { events: true }));
+		}
+		return changed;
+	}
+
+	/** Creates a task from a prefixed event nobody linked yet. */
+	private async importEvent(target: SyncTarget, event: RemoteEvent): Promise<void> {
+		if (!event.doc || !event.ownerUid) return;
+		const uid = event.ownerUid;
+		const context = this.eventContext(target);
+		const patch = readEventIntoTaskPatch(event.doc, "scheduled", context, true);
+		const { tags } = rehomeForList(
+			{ tags: mergeRemoteTags(patch.tags ?? [], this.taskTags(), this.taskTags()), projectTask: false },
+			undefined,
+			routeOf(target.list),
+			projectListId(routingFor(target.account))
+		);
+		const reminders = readEventReminders(event.doc, "scheduled");
+		const created = await this.api.tasks.create(
+			{
+				title: patch.title || "Untitled task",
+				// Empty strings rather than omitted keys: see applyRemotePatch.
+				scheduled: patch.scheduled ?? "",
+				due: "",
+				completedDate: "",
+				recurrence: "",
+				// A length equal to the default is what a task without an estimate gets.
+				...(patch.timeEstimate && patch.timeEstimate !== target.account.eventDefaultMinutes
+					? { timeEstimate: patch.timeEstimate }
+					: {}),
+				...(tags.length ? { tags } : {}),
+				...(reminders.length ? { reminders } : {}),
+				creationContext: "import",
+				customFrontmatter: {
+					[CALDAV_FRONTMATTER_KEYS.uid]: uid,
+					[CALDAV_FRONTMATTER_KEYS.href]: event.url,
+					...(event.etag ? { [CALDAV_FRONTMATTER_KEYS.etag]: event.etag } : {}),
+					[CALDAV_FRONTMATTER_KEYS.account]: target.list.id,
+					[CALDAV_FRONTMATTER_KEYS.syncedAt]: new Date().toISOString(),
+				},
+			},
+			CONTEXT
+		);
+		const stored = await this.api.tasks.get(created.path);
+		if (!stored) throw new Error(`TaskNotes did not return the imported task at ${created.path}`);
+		await this.recordFingerprint(created.path, getCalDavRelevantFingerprint(stored, { events: true }));
+		await this.indexResource({ uid, path: created.path, href: event.url });
+	}
+
+	// -----------------------------------------------------------------------
 	// Snapshots and routing
 	// -----------------------------------------------------------------------
 
@@ -1528,23 +1959,31 @@ export class CalDavSyncService {
 			const belongs =
 				linkedId === target.list.id ||
 				(!this.findTarget(linkedId) && (await this.routeTarget(task, activating))?.list === target.list);
-			if (belongs) snapshots.push(this.snapshotTask(task, file));
+			if (belongs) snapshots.push(this.snapshotTask(task, file, target.account.syncMode === "vevent"));
 		}
 
 		return snapshots;
 	}
 
-	private snapshotTask(task: TaskInfo, file: TFile): LocalTaskSnapshot {
+	private snapshotTask(task: TaskInfo, file: TFile, events = false): LocalTaskSnapshot {
 		const frontmatter = this.readFrontmatter(file);
 		return {
 			path: task.path,
 			uid: asString(frontmatter?.[CALDAV_FRONTMATTER_KEYS.uid]),
 			href: asString(frontmatter?.[CALDAV_FRONTMATTER_KEYS.href]),
 			etag: asString(frontmatter?.[CALDAV_FRONTMATTER_KEYS.etag]),
+			dueHref: asString(frontmatter?.[CALDAV_FRONTMATTER_KEYS.dueHref]),
+			dueEtag: asString(frontmatter?.[CALDAV_FRONTMATTER_KEYS.dueEtag]),
 			changedAtMs: localChangedAtMs(task, file),
 			syncedFingerprint: this.state.fingerprints[task.path],
-			fingerprint: getCalDavRelevantFingerprint(task),
+			fingerprint: getCalDavRelevantFingerprint(task, { events }),
 		};
+	}
+
+	/** Event mode counts the time estimate, which sets an event's length. */
+	private fingerprint(task: TaskInfo): string {
+		const events = this.findTarget(this.listIdAt(task.path))?.account.syncMode === "vevent";
+		return getCalDavRelevantFingerprint(task, { events });
 	}
 
 	private mappingContext(target: SyncTarget): VTodoMappingContext {
@@ -1735,6 +2174,49 @@ export class CalDavSyncService {
 
 interface RemoteSnapshotWithData extends RemoteTodoSnapshot {
 	data: string;
+}
+
+const EVENT_KINDS: readonly EventKind[] = ["scheduled", "due"];
+
+/** An event on the server. `doc` is null when it could not be read, which is not the same as gone. */
+interface RemoteEvent {
+	url: string;
+	etag?: string;
+	data: string;
+	doc: VTodoDocument | null;
+	kind: EventKind;
+	ownerUid?: string;
+	revisionMs: number | null;
+}
+
+function toRemoteEvent(url: string, etag: string | undefined, data: string | undefined): RemoteEvent {
+	const doc = data ? parseVTodoDocument(data, "VEVENT") : null;
+	return {
+		url,
+		etag,
+		data: data ?? "",
+		doc,
+		kind: doc ? eventKind(doc) : "scheduled",
+		ownerUid: doc ? eventOwnerUid(doc) : undefined,
+		revisionMs: doc ? readVTodoRevision(doc) : null,
+	};
+}
+
+/** A server that sends no ETag on GET keeps the stored one, so the PUT's If-Match still catches a change. */
+function toRemoteEventOrUndefined(
+	resource: { url: string; etag?: string; data?: string } | null,
+	storedEtag: string | undefined
+): RemoteEvent | undefined {
+	return resource ? toRemoteEvent(resource.url, resource.etag ?? storedEtag, resource.data) : undefined;
+}
+
+function inCollection(url: string, collectionUrl: string): boolean {
+	return url.startsWith(`${collectionUrl.replace(/\/+$/u, "")}/`);
+}
+
+/** What the server copies of an account's events depend on besides the tasks. */
+function eventFormatKey(account: CalDavAccountSettings): string {
+	return JSON.stringify([account.eventPrefix, account.eventDueBlock, account.eventDefaultMinutes]);
 }
 
 function toRemoteSnapshot(

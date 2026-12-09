@@ -261,3 +261,21 @@ describe("createVTodoDocument", () => {
 		expect(getTextProperty(reparsed, "UID")).toBe("new-uid");
 	});
 });
+
+describe("VEVENT documents", () => {
+	const ics = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:e1", "SUMMARY:Lunch", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+
+	it("parses and serializes the component asked for", () => {
+		const doc = parseVTodoDocument(ics, "VEVENT");
+		expect(doc?.component).toBe("VEVENT");
+		expect(serializeVTodoDocument(doc as NonNullable<typeof doc>)).toContain("BEGIN:VEVENT");
+	});
+
+	it("does not mistake an event for a task", () => {
+		expect(parseVTodoDocument(ics)).toBeNull();
+	});
+
+	it("creates an empty event document", () => {
+		expect(serializeVTodoDocument(createVTodoDocument("VEVENT"))).toContain("BEGIN:VEVENT\r\nEND:VEVENT");
+	});
+});

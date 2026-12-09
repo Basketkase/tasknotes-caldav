@@ -402,6 +402,16 @@ describe("discoverCollections", () => {
 		</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
 	</d:multistatus>`;
 
+	it("keeps only VEVENT collections when asked for events", async () => {
+		const { requestFn } = recorder([
+			() => response(207, PRINCIPAL),
+			() => response(207, HOME_SET),
+			() => response(207, COLLECTIONS),
+		]);
+		const collections = await makeClient(requestFn).discoverCollections("VEVENT");
+		expect(collections.map((collection) => collection.displayName)).toEqual(["Events"]);
+	});
+
 	it("walks the discovery chain and keeps only VTODO collections", async () => {
 		const { calls, requestFn } = recorder([
 			() => response(207, PRINCIPAL),
@@ -527,5 +537,25 @@ describe("serverReason", () => {
 	it("returns undefined for bodies without a message", () => {
 		expect(serverReason({ text: "Internal Server Error" })).toBeUndefined();
 		expect(serverReason({ text: "" })).toBeUndefined();
+	});
+});
+
+describe("fetchAllEvents", () => {
+	it("asks for VEVENTs and returns their bodies", async () => {
+		const { calls, requestFn } = recorder([
+			() =>
+				response(
+					207,
+					`<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+						<d:response><d:href>/cal/e/1.ics</d:href><d:propstat><d:prop>
+							<d:getetag>"e1"</d:getetag><cal:calendar-data>BEGIN:VCALENDAR</cal:calendar-data>
+						</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+					</d:multistatus>`
+				),
+		]);
+		const events = await makeClient(requestFn).fetchAllEvents("https://cloud.example.com/cal/e/");
+
+		expect(calls[0].body).toContain('<cal:comp-filter name="VEVENT"/>');
+		expect(events).toEqual([{ url: "https://cloud.example.com/cal/e/1.ics", etag: "e1", data: "BEGIN:VCALENDAR" }]);
 	});
 });

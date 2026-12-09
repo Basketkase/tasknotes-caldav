@@ -13,6 +13,9 @@
 const NS_DAV = "DAV:";
 const NS_CALDAV = "urn:ietf:params:xml:ns:caldav";
 
+/** What a calendar collection can hold: tasks, or events. */
+export type CalendarComponent = "VTODO" | "VEVENT";
+
 export interface DavResponse {
 	href: string;
 	/** Response-level status, present on sync-collection removals (404). */
@@ -101,10 +104,11 @@ export function buildEtagListRequest(): string {
 }
 
 /**
- * Fetches every VTODO in a collection, bodies included. `REPORT Depth: 1`.
- * Used for the first sync and as the fallback when sync-collection is absent.
+ * Fetches every VTODO (or VEVENT) in a collection, bodies included.
+ * `REPORT Depth: 1`. Used for the first sync and as the fallback when
+ * sync-collection is absent.
  */
-export function buildCalendarQueryVTodoRequest(): string {
+export function buildCalendarQueryRequest(component: CalendarComponent = "VTODO"): string {
 	return `${XML_HEADER}
 <cal:calendar-query xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
   <d:prop>
@@ -113,10 +117,14 @@ export function buildCalendarQueryVTodoRequest(): string {
   </d:prop>
   <cal:filter>
     <cal:comp-filter name="VCALENDAR">
-      <cal:comp-filter name="VTODO"/>
+      <cal:comp-filter name="${component}"/>
     </cal:comp-filter>
   </cal:filter>
 </cal:calendar-query>`;
+}
+
+export function buildCalendarQueryVTodoRequest(): string {
+	return buildCalendarQueryRequest("VTODO");
 }
 
 /**
@@ -205,14 +213,21 @@ export function parseSyncCollection(xml: string): SyncCollectionChanges {
 	return syncToken ? { syncToken, changed, removed } : { changed, removed };
 }
 
-/** Filters a collections PROPFIND down to those that can hold VTODOs. */
-export function selectVTodoCollections(responses: readonly DavResponse[]): DavResponse[] {
+/** Filters a collections PROPFIND down to those that can hold VTODOs (or VEVENTs). */
+export function selectCollections(
+	responses: readonly DavResponse[],
+	component: CalendarComponent = "VTODO"
+): DavResponse[] {
 	return responses.filter((response) => {
 		if (!response.resourceTypes.includes("calendar")) return false;
 		// An absent component set means "everything is supported" per RFC 4791.
 		if (response.supportedComponents.length === 0) return true;
-		return response.supportedComponents.includes("VTODO");
+		return response.supportedComponents.includes(component);
 	});
+}
+
+export function selectVTodoCollections(responses: readonly DavResponse[]): DavResponse[] {
+	return selectCollections(responses, "VTODO");
 }
 
 function parseResponse(element: Element): DavResponse {

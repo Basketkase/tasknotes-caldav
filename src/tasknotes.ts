@@ -41,6 +41,8 @@ export interface TaskInfo {
 	projects?: string[];
 	recurrence?: string;
 	completedDate?: string;
+	/** Minutes. */
+	timeEstimate?: number;
 	dateModified?: string;
 	reminders?: Reminder[];
 	blockedBy?: TaskDependency[];

@@ -1,10 +1,13 @@
 import {
+	addMinutes,
 	formatIcsDateValue,
 	icsDateValueToTaskDate,
 	icsStampToEpochMs,
 	isoToIcsUtcStamp,
+	minutesBetween,
 	parseIcsDateValue,
 	taskDateToIcsDateValue,
+	zoneToUtcViaIntl,
 } from "../../src/caldav/icsDateValue";
 
 // jest.config.js pins TZ=UTC, so local wall time and UTC wall time coincide
@@ -210,5 +213,38 @@ describe("stamps", () => {
 		const older = icsStampToEpochMs("20250901T120000Z")!;
 		const newer = icsStampToEpochMs("20250901T120500Z")!;
 		expect(newer).toBeGreaterThan(older);
+	});
+});
+
+describe("event timing helpers", () => {
+	const utc = (value: string) => ({ dateOnly: false, value, utc: true });
+
+	it("adds minutes across midnight", () => {
+		expect(addMinutes(utc("2026-12-10T23:30:00"), 45).value).toBe("2026-12-11T00:15:00");
+	});
+
+	it("adds days to a date", () => {
+		expect(addMinutes({ dateOnly: true, value: "2026-12-31", utc: false }, 24 * 60).value).toBe("2027-01-01");
+	});
+
+	it("measures the minutes between two times of the same form", () => {
+		expect(minutesBetween(utc("2026-12-10T09:00:00"), utc("2026-12-10T10:30:00"))).toBe(90);
+	});
+
+	it("measures nothing for dates, or times of different forms", () => {
+		const date = { dateOnly: true, value: "2026-12-10", utc: false };
+		expect(minutesBetween(date, date)).toBeNull();
+		expect(minutesBetween(utc("2026-12-10T09:00:00"), { dateOnly: false, value: "2026-12-10T10:00:00", utc: false })).toBeNull();
+	});
+});
+
+describe("zoneToUtcViaIntl", () => {
+	it("resolves winter and summer wall times in Berlin", () => {
+		expect(zoneToUtcViaIntl("2026-12-10T10:00:00", "Europe/Berlin")).toBe("2026-12-10T09:00:00.000Z");
+		expect(zoneToUtcViaIntl("2026-07-10T10:00:00", "Europe/Berlin")).toBe("2026-07-10T08:00:00.000Z");
+	});
+
+	it("gives null for a zone Intl does not know", () => {
+		expect(zoneToUtcViaIntl("2026-12-10T10:00:00", "W. Europe Standard Time")).toBeNull();
 	});
 });

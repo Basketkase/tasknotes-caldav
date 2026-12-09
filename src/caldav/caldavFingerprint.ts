@@ -28,6 +28,9 @@ export const CALDAV_FRONTMATTER_KEYS = {
 	href: "caldav_href",
 	etag: "caldav_etag",
 	syncedAt: "caldav_synced_at",
+	// Event mode: the due-date event, next to `href`/`etag` of the scheduled one.
+	dueHref: "caldav_due_href",
+	dueEtag: "caldav_due_etag",
 	// Holds the task list's id. Named before an account could have several
 	// lists; a pre-0.4.0 account's single list kept the account's id.
 	account: "caldav_account",
@@ -54,6 +57,8 @@ export interface CalDavFingerprintState {
 	blockedBy?: string[];
 	/** Reminders, as VALARM. */
 	reminders?: string[];
+	/** Event mode only: it sets an event's length. */
+	timeEstimate?: number;
 }
 
 /**
@@ -63,11 +68,14 @@ export interface CalDavFingerprintState {
  * time entries, and anything else a VTODO cannot represent — so that writing
  * sync metadata, or tracking time, never triggers a redundant remote write.
  *
+ * Event mode also counts the time estimate. It is left out otherwise, or every
+ * VTODO user's tasks would look edited once after an upgrade.
+ *
  * `blocking` and `hasSubtasks` are excluded too: both are derived from other
  * tasks' frontmatter, so including them would make an edit to one task look
  * like an edit to all its neighbours.
  */
-export function getCalDavRelevantFingerprint(task: TaskInfo): string {
+export function getCalDavRelevantFingerprint(task: TaskInfo, options: { events?: boolean } = {}): string {
 	const state: CalDavFingerprintState = {
 		title: task.title,
 		status: task.status,
@@ -103,6 +111,7 @@ export function getCalDavRelevantFingerprint(task: TaskInfo): string {
 					)
 					.sort()
 			: undefined,
+		...(options.events ? { timeEstimate: task.timeEstimate } : {}),
 	};
 	return JSON.stringify(state);
 }

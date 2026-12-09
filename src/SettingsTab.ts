@@ -18,6 +18,7 @@ import {
 	DEFAULT_ACCOUNT,
 	type CalDavAccountSettings,
 	type CalDavRemoteDeletionPolicy,
+	type CalDavSyncMode,
 	type CalDavTaskList,
 } from "./settings";
 
@@ -66,7 +67,7 @@ export class CalDavSettingTab extends PluginSettingTab {
 		containerEl.empty();
 
 		containerEl.createEl("p", {
-			text: "Two-way sync between your TaskNotes tasks and a CalDAV task list, such as Nextcloud, Apple Reminders, Radicale or Baikal. Tasks sync as VTODO entries, not as calendar events.",
+			text: "Two-way sync between your TaskNotes tasks and CalDAV, such as Nextcloud, Apple Reminders, Radicale, Baikal or Fastmail. Each account syncs tasks either as VTODO entries in a task list, or as events in a calendar.",
 		});
 
 		new Setting(containerEl)
@@ -218,7 +219,29 @@ export class CalDavSettingTab extends PluginSettingTab {
 				})
 			);
 
+		const events = account.syncMode === "vevent";
+		new Setting(body)
+			.setName("Sync tasks as")
+			.setDesc(
+				account.lists.length > 0
+					? "Task lists and calendars are different collections, so this can only change while the account has none. Stop syncing its lists first."
+					: "Task list entries (VTODO), or calendar events (VEVENT): a task with a scheduled or due date becomes an event, a task with neither is left out."
+			)
+			.addDropdown((dropdown) =>
+				dropdown
+					.addOptions({ vtodo: "Task list entries (VTODO)", vevent: "Calendar events (VEVENT)" })
+					.setValue(account.syncMode)
+					.setDisabled(account.lists.length > 0)
+					.onChange((value) => {
+						account.syncMode = value as CalDavSyncMode;
+						this.discovered.delete(account.id);
+						this.save();
+						this.display();
+					})
+			);
+
 		this.renderLists(body, account);
+		if (events) this.renderEventOptions(body, account);
 		const only = new Setting(body).setName("Only tasks in folders");
 		this.renderChips(only.descEl, account.includeFolders, "Pick up only tasks inside these folders, subfolders included. Leave empty for no folder restriction.", this.folderChips(), (folders) => {
 			account.includeFolders = folders;
@@ -243,22 +266,25 @@ export class CalDavSettingTab extends PluginSettingTab {
 				});
 			});
 
-		new Setting(body)
-			.setName("When a task is deleted on the server")
-			.setDesc("What happens to the local note when its entry disappears from the server.")
-			.addDropdown((dropdown) =>
-				dropdown
-					.addOptions({
-						archive: "Archive the note",
-						unlink: "Keep the note and stop syncing it",
-						delete: "Delete the note",
-					})
-					.setValue(account.remoteDeletionPolicy)
-					.onChange((value) => {
-						account.remoteDeletionPolicy = value as CalDavRemoteDeletionPolicy;
-						this.save();
-					})
-			);
+		// Deleting an event only removes that date from the task, so there is nothing to choose.
+		if (!events) {
+			new Setting(body)
+				.setName("When a task is deleted on the server")
+				.setDesc("What happens to the local note when its entry disappears from the server.")
+				.addDropdown((dropdown) =>
+					dropdown
+						.addOptions({
+							archive: "Archive the note",
+							unlink: "Keep the note and stop syncing it",
+							delete: "Delete the note",
+						})
+						.setValue(account.remoteDeletionPolicy)
+						.onChange((value) => {
+							account.remoteDeletionPolicy = value as CalDavRemoteDeletionPolicy;
+							this.save();
+						})
+				);
+		}
 
 		new Setting(body)
 			.setName("Sync this account")
@@ -282,6 +308,46 @@ export class CalDavSettingTab extends PluginSettingTab {
 			.onClick(() => void this.removeAccount(account));
 	}
 
+	private renderEventOptions(body: HTMLElement, account: CalDavAccountSettings): void {
+		new Setting(body).setName("Events").setHeading();
+
+		new Setting(body)
+			.setName("Event title prefix")
+			.setDesc(
+				"Starts the title of every event written, such as “Task: Call dentist”. An event in these calendars whose title starts with it becomes a task, so type it on your phone to create one. Events without it are ignored. Changing it rewrites the titles already on the server."
+			)
+			.addText((text) =>
+				text.setValue(account.eventPrefix).onChange((value) => {
+					if (!value.trim()) return;
+					account.eventPrefix = value;
+					this.save();
+				})
+			);
+
+		new Setting(body)
+			.setName("Due date events")
+			.setDesc("Also add a short “Task Due: …” event at the due date and time, all-day when the due date has no time.")
+			.addToggle((toggle) =>
+				toggle.setValue(account.eventDueBlock).onChange((value) => {
+					account.eventDueBlock = value;
+					this.save();
+				})
+			);
+
+		new Setting(body)
+			.setName("Default event length")
+			.setDesc("Minutes for a timed event whose task has no time estimate.")
+			.addText((text) => {
+				text.inputEl.type = "number";
+				text.setValue(String(account.eventDefaultMinutes)).onChange((value) => {
+					const minutes = Number(value);
+					if (!Number.isFinite(minutes) || minutes < 1) return;
+					account.eventDefaultMinutes = Math.min(1440, Math.round(minutes));
+					this.save();
+				});
+			});
+	}
+
 	/** ButtonComponent.setIcon replaces the label, so icon and label get their own spans. */
 	private actionButton(parent: HTMLElement, icon: string, label: string): ButtonComponent {
 		const button = new ButtonComponent(parent);
@@ -295,10 +361,11 @@ export class CalDavSettingTab extends PluginSettingTab {
 	 * then where everything else and project tasks go, and what never syncs.
 	 */
 	private renderLists(body: HTMLElement, account: CalDavAccountSettings): void {
+		const noun = account.syncMode === "vevent" ? "calendar" : "list";
 		new Setting(body)
-			.setName("Task lists")
+			.setName(account.syncMode === "vevent" ? "Calendars" : "Task lists")
 			.setDesc(
-				"A task goes to the first list whose tags it has. When its tags change, it moves."
+				`A task goes to the first ${noun} whose tags it has. When its tags change, it moves.`
 			)
 			.setHeading()
 			.addButton((button) =>
@@ -550,9 +617,10 @@ export class CalDavSettingTab extends PluginSettingTab {
 
 		try {
 			const client = new CalDavClient({ serverUrl: account.serverUrl, credentials });
-			const collections = await client.discoverCollections();
+			const events = account.syncMode === "vevent";
+			const collections = await client.discoverCollections(events ? "VEVENT" : "VTODO");
 			if (collections.length === 0) {
-				new Notice("No task lists were found for this account.");
+				new Notice(`No ${events ? "calendars" : "task lists"} were found for this account.`);
 				return;
 			}
 
@@ -562,7 +630,7 @@ export class CalDavSettingTab extends PluginSettingTab {
 				list.name = collections.find((collection) => collection.url === list.url)?.displayName ?? list.name;
 			}
 			this.save();
-			new Notice(`Found ${collections.length} task list(s).`);
+			new Notice(`Found ${collections.length} ${events ? "calendar(s)" : "task list(s)"}.`);
 			this.display();
 		} catch (error) {
 			this.reportError(error);
